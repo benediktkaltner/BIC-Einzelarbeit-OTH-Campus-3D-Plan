@@ -67,6 +67,8 @@ button { cursor: pointer; }
 .poi { pointer-events: auto; width: 13px; height: 13px; border-radius: 50%; border: 2px solid var(--panel-solid); padding: 0; box-shadow: 0 0 0 1px rgba(0,0,0,.25); }
 .poi.food { background: var(--food); } .poi.service { background: var(--service); } .poi.mobil { background: var(--mobil); width: 10px; height: 10px; }
 .poi.sel { box-shadow: 0 0 0 3px var(--accent); }
+.poi.park, .tile.poi i.park { width: 20px; height: 20px; border-radius: 4px; background: #2F6FD6; color: #fff; font: 700 13px/1 Arial, sans-serif; display: grid; place-items: center; }
+.poi.park { border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,.45); }
 .pin { display: flex; flex-direction: column; align-items: center; pointer-events: none; }
 .pin .t { background: var(--accent); color: var(--accent-ink); font-weight: 500; font-size: 14px; padding: 5px 10px; box-shadow: var(--shadow); white-space: nowrap; }
 .pin .s { width: 2px; height: 26px; background: var(--accent); }
@@ -821,7 +823,6 @@ const M = {
   edgeSoft: new THREE.LineBasicMaterial({ transparent: true, opacity: 0.5 }),
   edgeSel: new THREE.LineBasicMaterial(),
   corridor: new THREE.LineDashedMaterial({ dashSize: 1.2, gapSize: 0.9 }),
-  entrance: lam(), entranceMain: lam(),
 };
 function applyTheme() {
   const cs = getComputedStyle(document.documentElement); const c = n => cs.getPropertyValue(n).trim() || '#888';
@@ -835,7 +836,6 @@ function applyTheme() {
   set(M.room, '--room'); set(M.roomSel, '--accent'); set(M.stair, '--stair');
   if (M.drape) { set(M.drape, '--drape'); set(M.roomHi, '--accent'); drapeMeshes.forEach(m => m.material.color.copy(M.drape.color)); }
   set(M.edge, '--edge'); set(M.edgeSoft, '--edge-soft'); set(M.edgeSel, '--accent'); set(M.corridor, '--corridor');
-  set(M.entrance, '--edge'); set(M.entranceMain, '--accent');
 }
 
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(6000, 6000).rotateX(-Math.PI / 2), M.ground);
@@ -1042,7 +1042,13 @@ function setRoomHighlight(room, y) {
 }
 // y of the cut floor (top of the slab) for the active selection
 // basement plans lie on the ground and reach past the footprints, so they sit just above roads and paths (0.18–0.2)
-function cutY(ent, lv) { return lv < 0 ? 0.24 : Math.max(0.06, levelBase(ent, lv)); }
+// above ground the whole plan group is cut at its lowest floor base for this level, so no building has to be stretched up to it
+function cutY(ent, lv) {
+  if (lv < 0) return 0.24;
+  const g = groupOf.get(ent); let y = Infinity;
+  (g ? g.ents : [ent]).forEach(e => e.units.forEach(u => { const f = u.floors.find(f => !f.roof && f.lv === lv); if (f) y = Math.min(y, f.y0); }));
+  return Math.max(0.06, isFinite(y) ? y : levelBase(ent, lv));
+}
 function cutOf(e) {
   if (!state.cut) return null;
   if (state.cut.ent === e) return state.cut.level;
@@ -1057,18 +1063,7 @@ function roomAt(gkey, lv, x, y) {
   return best;
 }
 
-/* entrances */
-const entranceGroup = new THREE.Group(); scene.add(entranceGroup);
-const entGeo = new THREE.CylinderGeometry(1.0, 1.0, 0.35, 18).translate(0, 0.3, 0);
-const entGeoMain = new THREE.CylinderGeometry(1.6, 1.6, 0.45, 24).translate(0, 0.35, 0);
-data.entrances.forEach(en => {
-  const pt = [en.x, en.y]; let best = null, bd = 5;
-  othEnts.forEach(e => e.units.forEach(u => u.polys.forEach(P => { const d = polyDist(pt, P.outer); if (d < bd) { bd = d; best = e; } })));
-  if (best) best.entrances.push(en);
-  const main = en.t === 'main';
-  const m = new THREE.Mesh(main ? entGeoMain : entGeo, main ? M.entranceMain : M.entrance);
-  m.position.copy(W(en.x, en.y)); entranceGroup.add(m);
-});
+/* entrances from OSM are neither drawn nor listed: too many of them were in the wrong place */
 
 /* POIs */
 const POI = {
@@ -1087,11 +1082,33 @@ const pois = data.pois.filter(p => POI[p.t]).filter(p => { const k = `${p.t}|${M
     return { i, ...p, type: POI[p.t][0], cat: POI[p.t][1], near: nd < 40 ? near : null, lv: isNaN(lv) ? null : lv };
   });
 
+/* large car parks: neighbouring parking areas merged, every lot of 7000 m² or more gets a P sign and a search entry */
+{
+  const lots = data.areas.filter(a => a.t === 'parking').map(a => {
+    const p = clean(a.p), A = Math.abs(p.reduce((s, q, i) => { const r = p[(i + 1) % p.length]; return s + q[0] * r[1] - r[0] * q[1]; }, 0) / 2);
+    const xs = p.map(q => q[0]), ys = p.map(q => q[1]);
+    return { A, x: xs.reduce((s, v) => s + v, 0) / xs.length, y: ys.reduce((s, v) => s + v, 0) / ys.length, box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
+  }).filter(l => l.A >= 1500);
+  const near = (a, b) => a[0] - 2 <= b[2] && b[0] - 2 <= a[2] && a[1] - 2 <= b[3] && b[1] - 2 <= a[3];   // touching parts only: separate lots are ≥ 7 m apart
+  const clusters = [];
+  lots.forEach(l => {
+    const hit = clusters.filter(c => c.parts.some(o => near(o.box, l.box)));
+    const c = hit.length ? hit[0] : { parts: [] };
+    if (!hit.length) clusters.push(c);
+    c.parts.push(l);
+    hit.slice(1).forEach(o => { c.parts.push(...o.parts); clusters.splice(clusters.indexOf(o), 1); });
+  });
+  const big = clusters.map(c => { const A = c.parts.reduce((s, o) => s + o.A, 0); return { A, x: c.parts.reduce((s, o) => s + o.x * o.A, 0) / A, y: c.parts.reduce((s, o) => s + o.y * o.A, 0) / A }; })
+    .filter(c => c.A >= 7000).sort((a, b) => a.x - b.x);
+  const side = big.length === 3 ? ['West', 'Mitte', 'Ost'] : big.length === 2 ? ['West', 'Ost'] : [];
+  big.forEach((c, k) => pois.push({ i: 9000 + k, t: 'parking', x: c.x, y: c.y, n: side[k] ? `Parkplatz ${side[k]}` : 'Parkplatz', type: `Parkplatz · ca. ${Math.round(c.A / 100) * 100} m²`, cat: 'park', near: null, lv: null }));
+}
+
 /* ---------- labels ---------- */
 const labelsEl = $('#labels');
 const labels = [];
 function addLabel(el, pos, on) { labelsEl.appendChild(el); const l = { el, pos, on, shown: true }; labels.push(l); return l; }
-const layers = { labels: true, entrances: true, food: true, mobil: false, context: true };
+const layers = { labels: true, food: true, mobil: false, context: true };
 try { Object.assign(layers, JSON.parse(localStorage.getItem('oth3d-layers') || '{}')); } catch (e) { /* storage unavailable */ }
 
 othEnts.forEach(e => {
@@ -1123,7 +1140,8 @@ pois.forEach(p => {
   const b = document.createElement('button'); b.type = 'button'; b.className = `poi ${p.cat}`;
   b.title = p.n ? `${p.n} (${p.type})` : p.type; b.setAttribute('aria-label', b.title);
   b.addEventListener('click', ev => { ev.stopPropagation(); select({ kind: 'poi', poi: p }); });
-  p.lbl = addLabel(b, W(p.x, p.y, 1.2), d => (p.cat === 'mobil' ? layers.mobil : layers.food) && d < (p.cat === 'mobil' ? 420 : 650));
+  if (p.cat === 'park') b.textContent = 'P';
+  p.lbl = addLabel(b, W(p.x, p.y, 1.2), d => p.cat === 'park' ? layers.labels && d < 1600 : (p.cat === 'mobil' ? layers.mobil : layers.food) && d < (p.cat === 'mobil' ? 420 : 650));
   p.lbl.center = true;
 });
 const pinEl = document.createElement('div'); pinEl.className = 'pin'; pinEl.innerHTML = '<span class="t"></span><span class="s"></span><span class="d"></span>';
@@ -1152,10 +1170,11 @@ function refreshStyles() {
     const ctxHidden = !e.oth && !layers.context;
     e.units.forEach(u => {
       const base = !e.oth ? M.other : e.isConstruction ? M.construction : M.bldg;
-      // floors below the cut are squeezed so their top meets the cut plane of the whole plan area
+      // floors below the cut are squeezed so their top meets the cut plane of the whole plan area, never stretched:
+      // a lower neighbour keeps its real height
       const below = cut === null ? [] : u.floors.filter(f => f.lv < cut && !(f.roof && f.lv >= cut));
       const top = below.length ? Math.max(...below.map(f => f.y0 + f.h)) : 0;
-      const sy = cut !== null && top > 0 ? Math.max(0.05, (dy - 0.3) / top) : 1;
+      const sy = cut !== null && top > 0 ? Math.min(1, Math.max(0.05, (dy - 0.3) / top)) : 1;
       u.floors.forEach(f => {
         let mode = 'normal';
         if (cut !== null) mode = f.lv > cut || (f.roof && f.lv >= cut) ? 'hidden' : f.lv === cut ? (state.cut.ent === e ? 'ghost' : 'hidden') : 'normal';
@@ -1172,7 +1191,7 @@ function refreshStyles() {
       Object.entries(u.plates).forEach(([lv, p]) => { if (p) p.mesh.visible = p.edges.visible = false; });
       if (cut !== null && cut >= 0) {
         const p = plateFor(u, cut) || (below.length ? plateFor(u, Math.max(...below.map(f => f.lv))) : null);
-        if (p) { p.mesh.visible = p.edges.visible = true; p.mesh.position.y = p.edges.position.y = dy - 0.3; }
+        if (p) { p.mesh.visible = p.edges.visible = true; p.mesh.position.y = p.edges.position.y = below.length ? top * sy : dy - 0.3; }
       }
     });
     if (e.label) e.label.el.classList.toggle('sel', selected);
@@ -1185,7 +1204,6 @@ function refreshStyles() {
   const sr = state.sel && state.sel.kind === 'room' ? state.sel.room : null;
   setRoomHighlight(sr && state.cut ? sr : null, dy + 0.02);
   pois.forEach(p => p.lbl.el.classList.toggle('sel', !!(state.sel && state.sel.kind === 'poi' && state.sel.poi === p)));
-  entranceGroup.visible = layers.entrances;
   needsLabels = true;
 }
 function setHover(e) { if (state.hover === e) return; state.hover = e; refreshStyles(); }
@@ -1301,7 +1319,7 @@ const index = [];
 othEnts.filter(e => e.ref || e.name).forEach(e => index.push({ kind: 'ent', ent: e, key: norm(`${e.ref} ${e.name} ${e.addr} ${e.parentName} gebaude${e.ref} ${e.alias || ''}`), ref: norm(e.ref) }));
 ents.filter(e => !e.oth && e.name).forEach(e => index.push({ kind: 'ent', ent: e, key: norm(`${e.name} ${e.addr}`), ref: '' }));
 rooms.filter(r => r.ref).forEach(r => index.push({ kind: 'room', room: r, key: norm(`${r.ref} ${r.label} raum`), ref: norm(r.ref) }));
-pois.filter(p => p.cat !== 'mobil' || p.n).forEach(p => index.push({ kind: 'poi', poi: p, key: norm(`${p.n || ''} ${p.type} ${p.t} ${p.t === 'toilets' ? 'toilette klo' : ''}`), ref: '' }));
+pois.filter(p => p.cat !== 'mobil' || p.n).forEach(p => index.push({ kind: 'poi', poi: p, key: norm(`${p.n || ''} ${p.type} ${p.t} ${p.t === 'toilets' ? 'toilette klo' : ''} ${p.cat === 'park' ? 'parken auto pkw' : ''}`), ref: '' }));
 function search(q) {
   const n = norm(q); if (!n) return [];
   const out = [];
@@ -1330,7 +1348,7 @@ function rowHTML(it, i) {
   if (it.kind === 'room') return `<li><button class="row" data-i="${i}" type="button"><span class="tile room">${esc(it.room.ref)}</span><span class="main"><span class="ttl">${esc(it.room.label || 'Raum ' + it.room.ref)}</span><span class="sub">${esc(it.room.ent.title)} · ${lvName(it.room.level)}</span></span><span></span></button></li>`;
   if (it.kind === 'ent') return `<li><button class="row" data-i="${i}" type="button">${tileFor(it.ent)}<span class="main"><span class="ttl">${esc(it.ent.title)}</span><span class="sub">${esc(entSub(it.ent))}</span></span><span></span></button></li>`;
   const p = it.poi;
-  return `<li><button class="row" data-i="${i}" type="button"><span class="tile poi"><i class="${p.cat}"></i></span><span class="main"><span class="ttl">${esc(p.n || p.type)}</span><span class="sub">${esc(p.n ? p.type : '')}${p.near ? (p.n ? ' · ' : '') + 'bei ' + esc(p.near.title) : ''}</span></span><span></span></button></li>`;
+  return `<li><button class="row" data-i="${i}" type="button"><span class="tile poi"><i class="${p.cat}">${p.cat === 'park' ? 'P' : ''}</i></span><span class="main"><span class="ttl">${esc(p.n || p.type)}</span><span class="sub">${esc(p.n ? p.type : '')}${p.near ? (p.n ? ' · ' : '') + 'bei ' + esc(p.near.title) : ''}</span></span><span></span></button></li>`;
 }
 function showResults() {
   currentResults = search(qEl.value);
@@ -1374,7 +1392,7 @@ function renderBrowse() {
   const sw = (k, label, dot) => `<label><input type="checkbox" id="layer-${k}" data-layer="${k}" ${layers[k] ? 'checked' : ''}>${dot ? `<i style="background:var(${dot})"></i>` : ''}${label}</label>`;
   pbody.innerHTML = `
     <section class="sec"><h3>Gebäude</h3><div class="list">${BROWSE.map((e, i) => `<button class="row" type="button" data-ent="${i}">${tileFor(e)}<span class="main"><span class="ttl">${esc(e.title)}</span><span class="sub">${esc(entSub(e))}</span></span><span></span></button>`).join('')}</div></section>
-    <section class="sec"><h3>Ebenen</h3><div class="layers">${sw('labels', 'Beschriftung')}${sw('entrances', 'Eingänge')}${sw('food', 'Essen & Service', '--food')}${sw('mobil', 'Rad & Parken', '--mobil')}${sw('context', 'Umgebung')}</div></section>
+    <section class="sec"><h3>Ebenen</h3><div class="layers">${sw('labels', 'Beschriftung')}${sw('food', 'Essen & Service', '--food')}${sw('mobil', 'Rad & Parken', '--mobil')}${sw('context', 'Umgebung')}</div></section>
     <section class="sec"><h3>Bedienung</h3><p class="hint">Ziehen verschiebt den Plan, Mausrad zoomt. Drehen und Neigen wie in Google Maps: <kbd>Strg</kbd> oder <kbd>Rechtsklick</kbd> + Ziehen, die Drehknöpfe oben rechts oder <kbd>Umschalt</kbd> + Pfeiltasten. Ein Klick auf den Kompass richtet nach Norden aus. Am Handy: ein Finger verschiebt, zwei Finger zoomen, drehen und neigen. Ein Klick auf ein Gebäude zeigt Details und Geschosse.</p>
     <p class="hint">Beim Aufschneiden eines Geschosses erscheint der offizielle Raumplan der OTH lagerichtig auf dem Boden. Räume darin lassen sich anklicken. Raumnummern folgen dem Schema <b>Gebäude · Geschoss · Nummer</b>, etwa <span style="font-family:var(--font-code)">B015</span> = Gebäude B, Erdgeschoss.</p></section>`;
 }
@@ -1383,7 +1401,6 @@ function renderEntity(e) {
   const named = e.rooms;
   const floorRooms = cut === null ? named : named.filter(r => r.level === cut);
   const group = e.ref ? othEnts.filter(o => o.ref === e.ref && o !== e) : [];
-  const entr = e.entrances.filter(en => en.n || en.t === 'main');
   const pg = groupOf.get(e), floors = floorsOf(e);
   const d = pg && cut !== null ? drapeFor(pg.key, cut) : null;
   const facts = [
@@ -1400,7 +1417,6 @@ function renderEntity(e) {
     ${named.length ? `<section class="sec"><h3>${cut === null ? `Räume laut Plan (${named.length})` : `Räume im ${lvLong(cut)} (${floorRooms.length})`}</h3>${floorRooms.length ? `<div class="list">${floorRooms.map(r => `<button class="row" type="button" data-room="${r.idx}"><span class="tile room">${esc(r.ref)}</span><span class="main"><span class="ttl">${esc(r.label || 'Raum')}</span><span class="sub">${lvName(r.level)}</span></span><span></span></button>`).join('')}</div>` : `<p class="note">In diesem Geschoss sind für dieses Gebäude keine Räume verzeichnet.</p>`}</section>`
       : e.oth && !floors.length ? `<p class="note">Für dieses Gebäude liegt kein Raumplan vor, deshalb lassen sich hier keine Geschosse oder Räume auswählen.</p>` : ''}
     ${group.length ? `<section class="sec"><h3>Ebenfalls Gebäude ${esc(e.ref)}</h3><div class="list">${group.map(g => `<button class="row" type="button" data-entid="${esc(g.id)}">${tileFor(g)}<span class="main"><span class="ttl">${esc(g.title)}</span><span class="sub">${esc(entSub(g))}</span></span><span></span></button>`).join('')}</div></section>` : ''}
-    ${entr.length ? `<section class="sec"><h3>Eingänge</h3><div class="tags">${entr.map(en => `<span>${esc(en.n || 'Haupteingang')}${en.t === 'main' && en.n ? ' (Haupteingang)' : ''}</span>`).join('')}</div></section>` : ''}
     <a class="ext" href="https://www.openstreetmap.org/${esc(e.osm)}" target="_blank" rel="noopener">In OpenStreetMap ansehen ↗</a>`;
 }
 function renderRoom(r) {
@@ -1418,13 +1434,12 @@ function renderCode(c) {
   pbody.innerHTML = `
     <button class="back" type="button" data-entid="${esc(e.id)}">‹ ${esc(e.title)}</button>
     <div class="dhead"><span class="tile code">${esc(c.code)}</span><div><h2>${esc(e.title)}</h2><p>${lvLong(c.level)}</p></div></div>
-    <p class="callout">Raum <b>${esc(c.code)}</b> liegt laut Raumnummer in <b>Gebäude ${esc(c.letter)}</b>, <b>${lvLong(c.level)}</b>. ${lvShown !== c.level ? `Das Modell kennt dieses Geschoss nicht und zeigt das ${lvLong(lvShown)}. ` : 'Das Geschoss ist im Modell aufgeschnitten. '}${groupOf.get(e) && drapeFor(groupOf.get(e).key, lvShown) ? 'Die Nummer ist nicht im Raumverzeichnis, steht aber im eingeblendeten Raumplan auf dem Boden.' : 'Die genaue Lage im Geschoss ist nicht erfasst.'}</p>
-    ${e.entrances.length ? `<section class="sec"><h3>Eingänge in Gebäude ${esc(c.letter)}</h3><div class="tags">${e.entrances.filter(en => en.n || en.t === 'main').map(en => `<span>${esc(en.n || 'Haupteingang')}</span>`).join('') || '<span>Eingänge sind als Punkte im Plan markiert</span>'}</div></section>` : ''}`;
+    <p class="callout">Raum <b>${esc(c.code)}</b> liegt laut Raumnummer in <b>Gebäude ${esc(c.letter)}</b>, <b>${lvLong(c.level)}</b>. ${lvShown !== c.level ? `Das Modell kennt dieses Geschoss nicht und zeigt das ${lvLong(lvShown)}. ` : 'Das Geschoss ist im Modell aufgeschnitten. '}${groupOf.get(e) && drapeFor(groupOf.get(e).key, lvShown) ? 'Die Nummer ist nicht im Raumverzeichnis, steht aber im eingeblendeten Raumplan auf dem Boden.' : 'Die genaue Lage im Geschoss ist nicht erfasst.'}</p>`;
 }
 function renderPoi(p) {
   pbody.innerHTML = `
     <button class="back" type="button" data-back>‹ Übersicht</button>
-    <div class="dhead"><span class="tile poi"><i class="${p.cat}"></i></span><div><h2>${esc(p.n || p.type)}</h2><p>${esc(p.n ? p.type : 'OpenStreetMap-Eintrag')}</p></div></div>
+    <div class="dhead"><span class="tile poi">${p.cat === 'park' ? '<i class="park">P</i>' : `<i class="${p.cat}"></i>`}</span><div><h2>${esc(p.n || p.type)}</h2><p>${esc(p.n ? p.type : 'OpenStreetMap-Eintrag')}</p></div></div>
     ${p.near || p.lv != null ? `<dl class="facts" style="grid-template-columns:1fr 1fr">${p.near ? `<div><dt>Nähe</dt><dd>${esc(p.near.ref ? 'Gebäude ' + p.near.ref : p.near.title)}</dd></div>` : ''}${p.lv != null ? `<div><dt>Geschoss</dt><dd>${lvName(p.lv)}</dd></div>` : ''}</dl>` : ''}
     ${p.near ? `<button class="row" type="button" data-entid="${esc(p.near.id)}">${tileFor(p.near)}<span class="main"><span class="ttl">${esc(p.near.title)}</span><span class="sub">Gebäude anzeigen</span></span><span></span></button>` : ''}`;
 }
