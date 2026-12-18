@@ -852,15 +852,33 @@ Object.entries(areaShapes).forEach(([t, shapes]) => { const m = new THREE.Mesh(f
 /* roads as ribbons */
 const ROADW = { tertiary: 8, secondary: 9, primary: 10, residential: 6, living_street: 5, unclassified: 5, service: 3.6, pedestrian: 4, footway: 2, path: 1.6, cycleway: 2.2, steps: 2, track: 2.5 };
 const ribbons = { road: [], path: [] };
+// parking aisles missing in OSM, each joined to existing nodes of the lot's perimeter road:
+[
+  // east car park: southern rows, same 17 m spacing as its northern rows
+  [[39, -210.3], [134, -211.2]], [[39, -228.2], [134, -229.0]], [[38.9, -245.3], [134, -246.0]],
+  // west car park: southern rows and the closing aisle along its south edge
+  [[-221.9, -215.3], [-156.1, -216.1]], [[-222.1, -231.1], [-155.8, -232.0]], [[-222.3, -247.4], [-155.7, -248.3]], [[-222.5, -262.8], [-155.5, -263.7]],
+  // car park by the kindergarten: the side aisle that joins its rows in the west
+  [[-393.7, -153.9], [-393.9, -169.8], [-394.1, -185.7], [-394.3, -202.2]],
+].forEach(p => data.roads.push({ t: 'service', p }));
+// west car park: OSM shifts the north half of its west aisle 2 m inwards; put those nodes (and the row ends on them)
+// back on the line of the south half
+data.roads.forEach(r => r.p && r.p.forEach(q => { if (q[0] > -219.8 && q[0] < -219.0 && q[1] > -190.2 && q[1] < -148.3) q[0] = -221.7 + (q[1] + 199.4) * 0.0126; }));
+// ends of a way: square corner (half a width) where it meets the end of another way, flush where it runs into the
+// middle of one (T-junction) or ends freely; bends inside a way overlap a little so they leave no gaps
+const endKey = ([x, y]) => `${Math.round(x)}|${Math.round(y)}`, endCount = new Map();
+data.roads.forEach(r => { if (ROADW[r.t] && r.p && r.p.length >= 2) [r.p[0], r.p[r.p.length - 1]].forEach(q => endCount.set(endKey(q), (endCount.get(endKey(q)) || 0) + 1)); });
 data.roads.forEach(r => {
   const w = ROADW[r.t]; if (!w || !r.p || r.p.length < 2) return;
   const arr = ['footway', 'path', 'cycleway', 'steps', 'pedestrian', 'track'].includes(r.t) ? ribbons.path : ribbons.road;
   const y = arr === ribbons.road ? 0.18 : 0.2;
-  for (let i = 0; i < r.p.length - 1; i++) {
+  const n = r.p.length, closed = endKey(r.p[0]) === endKey(r.p[n - 1]);
+  const endExt = q => closed || endCount.get(endKey(q)) > 1 ? w / 2 : 0;
+  for (let i = 0; i < n - 1; i++) {
     let [ax, ay] = r.p[i], [bx, by] = r.p[i + 1];
     const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy); if (L < 0.01) continue;
-    const ux = dx / L, uy = dy / L, ext = w * 0.45;
-    ax -= ux * ext; ay -= uy * ext; bx += ux * ext; by += uy * ext;
+    const ux = dx / L, uy = dy / L, ea = i === 0 ? endExt(r.p[0]) : w * 0.45, eb = i === n - 2 ? endExt(r.p[n - 1]) : w * 0.45;
+    ax -= ux * ea; ay -= uy * ea; bx += ux * eb; by += uy * eb;
     const nx = -uy * w / 2, ny = ux * w / 2;
     const q = [[ax + nx, ay + ny], [ax - nx, ay - ny], [bx - nx, by - ny], [bx + nx, by + ny]].map(([x, z]) => [x, y, -z]);
     arr.push(...q[0], ...q[1], ...q[2], ...q[0], ...q[2], ...q[3]);
@@ -886,6 +904,9 @@ function massing(t) {
   return { minH, H: Math.max(h, minH + 1), L: lv, roof: false, baseLv: !isNaN(minLv) ? minLv : Math.round(minH / FLOOR_H) };
 }
 
+// corrections to OSM: the new building south of the Seybothstraße site is finished but still mapped as a construction site
+const BUILDING_FIX = { 'way/1273074593': { building: 'university', name: 'Haus für Innovation und Transfer' } };
+data.buildings.forEach(b => { if (BUILDING_FIX[b.id]) b.tags = { ...(b.tags || {}), ...BUILDING_FIX[b.id] }; });
 const outlines = [], parts = [];
 data.buildings.forEach(b => {
   const polys = polysOf(b.rings); if (!polys.length) return;
@@ -1098,10 +1119,17 @@ const pois = data.pois.filter(p => POI[p.t]).filter(p => { const k = `${p.t}|${M
     c.parts.push(l);
     hit.slice(1).forEach(o => { c.parts.push(...o.parts); clusters.splice(clusters.indexOf(o), 1); });
   });
-  const big = clusters.map(c => { const A = c.parts.reduce((s, o) => s + o.A, 0); return { A, x: c.parts.reduce((s, o) => s + o.x * o.A, 0) / A, y: c.parts.reduce((s, o) => s + o.y * o.A, 0) / A }; })
-    .filter(c => c.A >= 7000).sort((a, b) => a.x - b.x);
+  const all = clusters.map(c => { const A = c.parts.reduce((s, o) => s + o.A, 0); return { A, x: c.parts.reduce((s, o) => s + o.x * o.A, 0) / A, y: c.parts.reduce((s, o) => s + o.y * o.A, 0) / A }; });
+  const big = all.filter(c => c.A >= 7000).sort((a, b) => a.x - b.x);
   const side = big.length === 3 ? ['West', 'Mitte', 'Ost'] : big.length === 2 ? ['West', 'Ost'] : [];
-  big.forEach((c, k) => pois.push({ i: 9000 + k, t: 'parking', x: c.x, y: c.y, n: side[k] ? `Parkplatz ${side[k]}` : 'Parkplatz', type: `Parkplatz · ca. ${Math.round(c.A / 100) * 100} m²`, cat: 'park', near: null, lv: null }));
+  big.forEach(c => { c.n = side[big.indexOf(c)] ? `Parkplatz ${side[big.indexOf(c)]}` : 'Parkplatz'; });
+  // smaller lots (5000 m² and up) are named after the nearest named building within 90 m, e.g. the kindergarten
+  all.filter(c => c.A >= 5000 && c.A < 7000).forEach(c => {
+    let best = null, bd = 90;
+    data.buildings.forEach(b => { const nm = b.tags && b.tags.name; if (!nm || !b.rings.length) return; const p = b.rings[0].p, cx = p.reduce((s, q) => s + q[0], 0) / p.length, cy = p.reduce((s, q) => s + q[1], 0) / p.length, d = Math.hypot(cx - c.x, cy - c.y); if (d < bd) { bd = d; best = nm; } });
+    if (best) { c.n = `Parkplatz beim ${best}`; big.push(c); }
+  });
+  big.forEach((c, k) => pois.push({ i: 9000 + k, t: 'parking', x: c.x, y: c.y, n: c.n, type: `Parkplatz · ca. ${Math.round(c.A / 100) * 100} m²`, cat: 'park', near: null, lv: null }));
 }
 
 /* ---------- labels ---------- */
